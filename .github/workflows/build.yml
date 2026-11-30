@@ -1,0 +1,81 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.27.4'
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform files
+        run: |
+          flutter create --platforms=android --org com.xmas --project-name xmas_vpn .
+          rm -rf test
+
+      - name: Build native tunnel library (hev-socks5-tunnel)
+        run: |
+          set -e
+          mkdir -p /tmp/hev && cd /tmp/hev
+          git clone --recursive --depth 1 https://github.com/heiher/hev-socks5-tunnel.git
+          mkdir jni
+          echo 'include $(call all-subdir-makefiles)' > jni/Android.mk
+          ln -s ../hev-socks5-tunnel jni/hev-socks5-tunnel
+          "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=/tmp/hev \
+            APP_BUILD_SCRIPT=/tmp/hev/jni/Android.mk \
+            "APP_ABI=armeabi-v7a arm64-v8a" APP_PLATFORM=android-24 \
+            NDK_LIBS_OUT=/tmp/hev/libs NDK_OUT=/tmp/hev/obj
+          for abi in armeabi-v7a arm64-v8a; do
+            mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/$abi"
+            cp "/tmp/hev/libs/$abi/libhev-socks5-tunnel.so" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/$abi/"
+          done
+          ls -R "$GITHUB_WORKSPACE/android/app/src/main/jniLibs"
+
+      - name: Apply Kotlin sources, manifest and gradle settings
+        run: |
+          set -e
+          D=android/app/src/main/kotlin/com/xmas/xmas_vpn
+          mkdir -p "$D" android/app/src/main/kotlin/hev/htproxy
+          cp native/MainActivity.kt native/XmasVpnService.kt native/TunnelSocketFactory.kt "$D/"
+          cp native/TProxyService.kt android/app/src/main/kotlin/hev/htproxy/
+          python3 - <<'PY'
+          import re, glob
+          m = 'android/app/src/main/AndroidManifest.xml'
+          s = open(m, encoding='utf8').read()
+          if 'BIND_VPN_SERVICE' not in s:
+              s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application', 1)
+              s = re.sub(r'android:label="[^"]*"', 'android:label="Xmas VPN"', s, count=1)
+              svc = ('<service android:name=".XmasVpnService" android:exported="false" '
+                     'android:permission="android.permission.BIND_VPN_SERVICE">'
+                     '<intent-filter><action android:name="android.net.VpnService"/></intent-filter></service>')
+              s = s.replace('</application>', svc + '\n    </application>', 1)
+              open(m, 'w', encoding='utf8').write(s)
+          for f in glob.glob('android/app/build.gradle*'):
+              t = open(f, encoding='utf8').read()
+              t = t.replace('flutter.minSdkVersion', '24')
+              t += '\ndependencies {\n    implementation("com.github.mwiede:jsch:0.2.20")\n}\n'
+              open(f, 'w', encoding='utf8').write(t)
+          PY
+
+      - name: Build APK
+        run: |
+          flutter pub get
+          flutter build apk --release --no-shrink --target-platform android-arm,android-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Xmas-VPN-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
